@@ -99,6 +99,22 @@ swresample = executable('swresample', 'swresample.c', include_directories: incdi
                         objects: swresample_objects, link_with: [img_utils, test_utils])
 test('swresample', swresample)
 
+scaletempo_files = [
+    'audio/aframe.c',
+    'audio/chmap_avchannel.c',
+    'audio/filter/af_scaletempo.c',
+    'audio/fmt-conversion.c',
+    'demux/packet.c',
+    'demux/packet_pool.c',
+    'filters/filter.c',
+    'filters/frame.c',
+]
+scaletempo_objects = libmpv.extract_objects(scaletempo_files)
+scaletempo = executable('scaletempo', 'scaletempo.c', include_directories: incdir,
+                        dependencies: [libavcodec, libavutil, libplacebo],
+                        objects: scaletempo_objects, link_with: [img_utils, test_utils])
+test('scaletempo', scaletempo)
+
 gl_video_objects = libmpv.extract_objects('video/out/gpu/ra.c',
                                           'video/out/gpu/utils.c')
 gl_video = executable('gl-video', 'gl_video.c', objects: gl_video_objects,
