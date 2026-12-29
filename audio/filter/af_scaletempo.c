@@ -40,6 +40,7 @@
 #include "audio/aframe.h"
 #include "audio/format.h"
 #include "common/common.h"
+#include "config.h"
 #include "filters/f_autoconvert.h"
 #include "filters/filter_internal.h"
 #include "filters/user_filters.h"
@@ -176,6 +177,217 @@ static void quadratic_interpolation_s16(
     }
 }
 
+#if HAVE_VECTOR
+
+static float taxicab_distance_float(const float *target, const float *source,
+                                    int num_samples)
+{
+    float sum = 0.0f;
+    int i = 0;
+
+#ifdef __AVX__
+    if (num_samples >= 16) {
+        typedef float v8sf __attribute__ ((vector_size (32), aligned (1)));
+        typedef uint32_t v8su __attribute__ ((vector_size (32), aligned (1)));
+        const v8su abs_mask = {
+            0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu,
+            0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu,
+        };
+        v8sf s0 = {0};
+        v8sf s1 = {0};
+        int limit = num_samples & ~15;
+        for (; i < limit; i += 16) {
+            v8sf t0, b0, t1, b1;
+            memcpy(&t0, target + i, sizeof(t0));
+            memcpy(&b0, source + i, sizeof(b0));
+            memcpy(&t1, target + i + 8, sizeof(t1));
+            memcpy(&b1, source + i + 8, sizeof(b1));
+
+            union { v8sf f; v8su u; } d0 = { .f = t0 - b0 };
+            union { v8sf f; v8su u; } d1 = { .f = t1 - b1 };
+            d0.u &= abs_mask;
+            d1.u &= abs_mask;
+            s0 += d0.f;
+            s1 += d1.f;
+        }
+        s0 += s1;
+        float vf[8];
+        memcpy(vf, &s0, sizeof(vf));
+        sum = ((vf[0] + vf[4]) + (vf[1] + vf[5])) +
+              ((vf[2] + vf[6]) + (vf[3] + vf[7]));
+    }
+#else
+    if (num_samples >= 16) {
+        typedef float v4sf __attribute__ ((vector_size (16), aligned (1)));
+        typedef uint32_t v4su __attribute__ ((vector_size (16), aligned (1)));
+        const v4su abs_mask = {
+            0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu,
+        };
+        v4sf s0 = {0};
+        v4sf s1 = {0};
+        v4sf s2 = {0};
+        v4sf s3 = {0};
+        int limit = num_samples & ~15;
+        for (; i < limit; i += 16) {
+            v4sf t0, b0, t1, b1, t2, b2, t3, b3;
+            memcpy(&t0, target + i, sizeof(t0));
+            memcpy(&b0, source + i, sizeof(b0));
+            memcpy(&t1, target + i + 4, sizeof(t1));
+            memcpy(&b1, source + i + 4, sizeof(b1));
+            memcpy(&t2, target + i + 8, sizeof(t2));
+            memcpy(&b2, source + i + 8, sizeof(b2));
+            memcpy(&t3, target + i + 12, sizeof(t3));
+            memcpy(&b3, source + i + 12, sizeof(b3));
+
+            union { v4sf f; v4su u; } d0 = { .f = t0 - b0 };
+            union { v4sf f; v4su u; } d1 = { .f = t1 - b1 };
+            union { v4sf f; v4su u; } d2 = { .f = t2 - b2 };
+            union { v4sf f; v4su u; } d3 = { .f = t3 - b3 };
+            d0.u &= abs_mask;
+            d1.u &= abs_mask;
+            d2.u &= abs_mask;
+            d3.u &= abs_mask;
+            s0 += d0.f;
+            s1 += d1.f;
+            s2 += d2.f;
+            s3 += d3.f;
+        }
+        s0 += s2;
+        s1 += s3;
+        s0 += s1;
+        float vf[4];
+        memcpy(vf, &s0, sizeof(vf));
+        sum = (vf[0] + vf[1]) + (vf[2] + vf[3]);
+    }
+#endif
+
+    for (; i < num_samples; i++)
+        sum += fabsf(target[i] - source[i]);
+    return sum;
+}
+
+static int32_t taxicab_distance_s16(const int16_t *target,
+                                    const int16_t *source, int num_samples)
+{
+    uint32_t sum = 0;
+    int i = 0;
+
+#ifdef __AVX2__
+    if (num_samples >= 32) {
+        typedef int16_t v16hi __attribute__ ((vector_size (32), aligned (1)));
+        typedef uint16_t v16hu __attribute__ ((vector_size (32), aligned (1)));
+        typedef uint32_t v8su __attribute__ ((vector_size (32), aligned (1)));
+        const v8su lo_mask = {
+            0xffffu, 0xffffu, 0xffffu, 0xffffu,
+            0xffffu, 0xffffu, 0xffffu, 0xffffu,
+        };
+        v8su s0 = {0};
+        v8su s1 = {0};
+        v8su s2 = {0};
+        v8su s3 = {0};
+        int limit = num_samples & ~31;
+        for (; i < limit; i += 32) {
+            v16hi a0, c0, a1, c1;
+            memcpy(&a0, target + i, sizeof(a0));
+            memcpy(&c0, source + i, sizeof(c0));
+            memcpy(&a1, target + i + 16, sizeof(a1));
+            memcpy(&c1, source + i + 16, sizeof(c1));
+
+            // For signed 16-bit samples, (uint16_t)(max - min) == |a - c| in [0, 65535].
+            v16hi m0 = a0 > c0;
+            v16hu d0 = (v16hu)((a0 & m0) | (c0 & ~m0)) -
+                       (v16hu)((c0 & m0) | (a0 & ~m0));
+            v8su w0;
+            memcpy(&w0, &d0, sizeof(w0));
+            s0 += w0 & lo_mask;
+            s1 += w0 >> 16;
+
+            v16hi m1 = a1 > c1;
+            v16hu d1 = (v16hu)((a1 & m1) | (c1 & ~m1)) -
+                       (v16hu)((c1 & m1) | (a1 & ~m1));
+            v8su w1;
+            memcpy(&w1, &d1, sizeof(w1));
+            s2 += w1 & lo_mask;
+            s3 += w1 >> 16;
+        }
+        s0 += s1;
+        s2 += s3;
+        s0 += s2;
+        uint32_t vu[8];
+        memcpy(vu, &s0, sizeof(vu));
+        sum = vu[0] + vu[1] + vu[2] + vu[3] + vu[4] + vu[5] + vu[6] + vu[7];
+    }
+#else
+    if (num_samples >= 16) {
+        typedef int16_t v8hi __attribute__ ((vector_size (16), aligned (1)));
+        typedef uint16_t v8hu __attribute__ ((vector_size (16), aligned (1)));
+        typedef uint32_t v4su __attribute__ ((vector_size (16), aligned (1)));
+        const v4su lo_mask = { 0xffffu, 0xffffu, 0xffffu, 0xffffu };
+        v4su s0 = {0};
+        v4su s1 = {0};
+        v4su s2 = {0};
+        v4su s3 = {0};
+        int limit = num_samples & ~15;
+        for (; i < limit; i += 16) {
+            v8hi a0, c0, a1, c1;
+            memcpy(&a0, target + i, sizeof(a0));
+            memcpy(&c0, source + i, sizeof(c0));
+            memcpy(&a1, target + i + 8, sizeof(a1));
+            memcpy(&c1, source + i + 8, sizeof(c1));
+
+            // For signed 16-bit samples, (uint16_t)(max - min) == |a - c| in [0, 65535].
+            v8hi m0 = a0 > c0;
+            v8hu d0 = (v8hu)((a0 & m0) | (c0 & ~m0)) -
+                      (v8hu)((c0 & m0) | (a0 & ~m0));
+            v4su w0;
+            memcpy(&w0, &d0, sizeof(w0));
+            s0 += w0 & lo_mask;
+            s1 += w0 >> 16;
+
+            v8hi m1 = a1 > c1;
+            v8hu d1 = (v8hu)((a1 & m1) | (c1 & ~m1)) -
+                      (v8hu)((c1 & m1) | (a1 & ~m1));
+            v4su w1;
+            memcpy(&w1, &d1, sizeof(w1));
+            s2 += w1 & lo_mask;
+            s3 += w1 >> 16;
+        }
+        s0 += s1;
+        s2 += s3;
+        s0 += s2;
+        uint32_t vu[4];
+        memcpy(vu, &s0, sizeof(vu));
+        sum = vu[0] + vu[1] + vu[2] + vu[3];
+    }
+#endif
+
+    for (; i < num_samples; i++)
+        sum += (uint32_t)abs((int32_t)target[i] - source[i]);
+    return (int32_t)sum;
+}
+
+#else // !HAVE_VECTOR
+
+static float taxicab_distance_float(const float *target, const float *source,
+                                    int num_samples)
+{
+    float sum = 0.0f;
+    for (int i = 0; i < num_samples; i++)
+        sum += fabsf(target[i] - source[i]);
+    return sum;
+}
+
+static int32_t taxicab_distance_s16(const int16_t *target,
+                                    const int16_t *source, int num_samples)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < num_samples; i++)
+        sum += (uint32_t)abs((int32_t)target[i] - source[i]);
+    return (int32_t)sum;
+}
+
+#endif // HAVE_VECTOR
+
 static int best_overlap_offset_float(struct priv *s)
 {
     int num_channels = s->num_channels, frames_search = s->frames_search;
@@ -188,9 +400,8 @@ static int best_overlap_offset_float(struct priv *s)
     float best_distance = FLT_MAX;
     int best_offset_approx = 0;
     for (int offset = 0; offset < frames_search; offset += step_size) {
-        float distance = 0;
-        for (int i = 0; i < num_samples; i++)
-            distance += fabsf(target[i] - source[offset * num_channels + i]);
+        float distance = taxicab_distance_float(
+            target, source + offset * num_channels, num_samples);
 
         int offset_approx = offset;
         history[0] = history[1];
@@ -213,9 +424,8 @@ static int best_overlap_offset_float(struct priv *s)
     int min_offset = MPMAX(0, best_offset_approx - step_size + 1);
     int max_offset = MPMIN(frames_search, best_offset_approx + step_size);
     for (int offset = min_offset; offset < max_offset; offset++) {
-        float distance = 0;
-        for (int i = 0; i < num_samples; i++)
-            distance += fabsf(target[i] - source[offset * num_channels + i]);
+        float distance = taxicab_distance_float(
+            target, source + offset * num_channels, num_samples);
         if (distance < best_distance) {
             best_distance = distance;
             best_offset  = offset;
@@ -237,9 +447,8 @@ static int best_overlap_offset_s16(struct priv *s)
     int32_t best_distance = INT32_MAX;
     int best_offset_approx = 0;
     for (int offset = 0; offset < frames_search; offset += step_size) {
-        int32_t distance = 0;
-        for (int i = 0; i < num_samples; i++)
-            distance += abs((int32_t)target[i] - source[offset * num_channels + i]);
+        int32_t distance = taxicab_distance_s16(
+            target, source + offset * num_channels, num_samples);
 
         int offset_approx = offset;
         history[0] = history[1];
@@ -262,9 +471,8 @@ static int best_overlap_offset_s16(struct priv *s)
     int min_offset = MPMAX(0, best_offset_approx - step_size + 1);
     int max_offset = MPMIN(frames_search, best_offset_approx + step_size);
     for (int offset = min_offset; offset < max_offset; offset++) {
-        int32_t distance = 0;
-        for (int i = 0; i < num_samples; i++)
-            distance += abs((int32_t)target[i] - source[offset * num_channels + i]);
+        int32_t distance = taxicab_distance_s16(
+            target, source + offset * num_channels, num_samples);
         if (distance < best_distance) {
             best_distance = distance;
             best_offset  = offset;
